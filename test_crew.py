@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Unit tests for crew.py's pure helpers — no board, no network.
+
+    python3 scripts/test_crew.py        # plain asserts, no pytest needed
+    python3 -m pytest scripts/test_crew.py
+
+Everything here is a decision that was once wrong and silent: a claim aged by an
+hour because of DST, a comment the board could not render, an `--as` the docs use
+but the parser rejected, a task id that collides.
+"""
+
+from __future__ import annotations
+
+import calendar
+import contextlib
+import io
+import os
+import re
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import crew  # noqa: E402  (the script under test sits beside this test)
+
+
+def in_zone(zone: str, call):
+    """Run `call` with TZ set to `zone` (tzset is process-global, so restore it)."""
+    saved = os.environ.get("TZ")
+    os.environ["TZ"] = zone
+    time.tzset()
+    try:
+        return call()
+    finally:
+        if saved is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = saved
+        time.tzset()
+
+
+def test_parse_iso_is_exact_in_a_dst_zone():
+    # America/Denver is UTC-7 in summer (MDT) and UTC-6 in winter (MST). The old
+    # `mktime(...) - time.timezone` path read the UTC stamp as local time and
+    # subtracted the STANDARD offset, so every claim's age was off by an hour for
+    # half the year (and could go negative). Exact epochs pin the whole thing.
+    summer = in_zone("America/Denver", lambda: crew.parse_iso("2026-07-15T12:00:00Z"))
+    winter = in_zone("America/Denver", lambda: crew.parse_iso("2026-01-15T12:00:00Z"))
+    assert summer == 1784116800, summer
+    assert winter == 1768478400, winter
+
+
+def test_parse_iso_does_not_depend_on_the_local_zone():
+    stamp = "2026-11-20T21:17:36Z"
+    utc = in_zone("UTC", lambda: crew.parse_iso(stamp))
+    sydney = in_zone("Australia/Sydney", lambda: crew.parse_iso(stamp))
+    denver = in_zone("America/Denver", lambda: crew.parse_iso(stamp))
+    expected = calendar.timegm(time.strptime(stamp[:19], "%Y-%m-%dT%H:%M:%S"))
+    assert utc == sydney == denver == expected
+
+
+def test_parse_iso_tolerates_the_hosts_nanoseconds_and_junk():
+    assert crew.parse_iso("2026-11-20T21:17:36.605888766Z") == 1795209456
+    assert crew.parse_iso("") == 0.0
+    assert crew.parse_iso("not a time") == 0.0
+    assert crew.parse_iso(None) == 0.0
+
+
+def test_age_minutes_of_a_recent_heartbeat_is_small_in_a_dst_zone():
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 30 * 60))
+    minutes = in_zone("America/Denver", lambda: crew.age_minutes(stamp))
+    assert 29 <= minutes <= 31, minutes
+
+
+def test_age_minutes_of_an_unreadable_stamp_is_huge():
+    # A claim nobody can date must read as stale, never as live.
+    assert crew.age_minutes("") >= crew.CLAIM_TTL_S
+    assert crew.age_minutes("garbage") >= crew.CLAIM_TTL_S
+
+
+def test_message_key_shape_sorts_by_time():
+    key = crew.message_key()
+    assert re.fullmatch(r"\d{8}T\d{6}000Z\.[a-z0-9]{4}", key), key
+    assert key.endswith("Z." + key.rsplit(".", 1)[1])
+    # Compact UTC stamp first: lexicographic order is chronological order.
+    earlier = "20261120T211736000Z.aaaa"
+    assert earlier < key or earlier[:8] < key[:8]
+
+
+def test_mint_task_id_is_four_board_characters_and_avoids_taken_ids():
+    taken = {"ops2", "drft"}
+    ids = {crew.mint_task_id(taken) for _ in range(50)}
+    assert len(ids) == 50, "minted ids must not repeat on one board"
+    for minted in ids:
+        assert re.fullmatch(r"[a-z0-9]{4}", minted), minted
+        assert minted not in taken
+    # It must actually avoid a board that holds every id but one it can see.
+    assert crew.mint_task_id({"aaaa"}) != "aaaa"
+
+
+def test_say_on_writes_the_fields_the_board_renders():
+    # The task drawer renders `text` and tags `agent` (tools/crew-board/app.js). A
+    # row written with only author/body is invisible, which is what happened to
+    # every task comment until this was fixed — hence the assertion on both.
+    captured = {}
+
+    def fake_put(collection, key, value):
+        captured.update({"collection": collection, "key": key, "value": value})
+
+    real_put = crew.put
+    crew.put = fake_put
+    try:
+        crew.say_on("ops2", "hello board", "worker-ops2")
+    finally:
+        crew.put = real_put
+    assert captured["collection"] == "task-comments", captured
+    assert captured["key"].startswith("ops2."), captured["key"]
+    value = captured["value"]
+    assert value["text"] == "hello board", value
+    assert value["agent"] == "worker-ops2", value
+    assert value["task"] == "ops2", value
+    assert value["author"] == "worker-ops2" and value["body"] == "hello board", value
+    assert value["created_at"].endswith("Z"), value
+
+
+def test_as_parses_before_and_after_the_subcommand():
+    # docs/CREW-PREAMBLE.md and AGENTS.md §6 spell the claim with `--as` LAST. It
+    # used to exit 2 there, so the canonical command in the docs did not run.
+    parser = crew.build_parser()
+    before = parser.parse_args(["--as", "worker-x", "claim", "ops2", "--files", "a,b", "--doing", "x"])
+    after = parser.parse_args(["claim", "ops2", "--files", "a,b", "--doing", "x", "--as", "worker-x"])
+    equals = parser.parse_args(["claim", "ops2", "--as=worker-x"])
+    assert before.as_name == after.as_name == equals.as_name == "worker-x"
+    # main() normalizes the SUPPRESS default to None before dispatch.
+    assert getattr(parser.parse_args(["claim", "ops2"]), "as_name", None) is None
+    # Same for the other canonical verbs, --as last.
+    for argv in (["beat", "ops2", "--doing", "x", "--as", "worker-x"],
+                 ["done", "ops2", "--note", "x", "--as", "worker-x"],
+                 ["block", "ops2", "need a ruling", "--as", "worker-x"],
+                 ["say", "-t", "ops2", "review: ok", "--as", "worker-x"]):
+        assert parser.parse_args(argv).as_name == "worker-x", argv
+
+
+def test_task_priority_is_an_int_at_the_parser():
+    # The board sorts on priority; a string priority crashes the sort.
+    parser = crew.build_parser()
+    args = parser.parse_args(["task", "--title", "t", "--priority", "1", "--gh", "30"])
+    assert args.priority == 1 and isinstance(args.priority, int), args.priority
+    assert args.gh == 30
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):  # argparse prints usage on refusal
+            parser.parse_args(["task", "--title", "t", "--priority", "high"])
+    except SystemExit as exit_code:
+        assert exit_code.code == 2, exit_code.code
+    else:
+        raise AssertionError("a non-integer priority must be refused")
+
+
+def test_board_url_parses_the_host_and_page_shapes():
+    # Two shapes, because both are what a person copies: a host, or the board page.
+    assert crew.parse_board("https://boards.example") == (
+        "https://boards.example", os.environ.get("CREW_SLUG", crew.DEFAULT_SLUG))
+    assert crew.parse_board("https://boards.example/p/my-crew/") == ("https://boards.example", "my-crew")
+    assert crew.parse_board("https://boards.example/p/my-crew") == ("https://boards.example", "my-crew")
+
+
+def test_board_url_that_is_neither_host_nor_page_is_refused():
+    # Reading the default board after a typo would look like coordination that never
+    # happened — so an api path or a bare word is a stop, not a silent fallback.
+    for bad in ("https://boards.example/api/v1/artifacts/x", "boards.example", ""):
+        try:
+            crew.parse_board(bad)
+        except SystemExit as refusal:
+            assert "--board" in str(refusal.code), refusal.code
+        else:
+            raise AssertionError(f"parse_board accepted {bad!r}")
+
+
+def test_board_flag_parses_before_and_after_the_subcommand_and_points_every_url_at_one_board():
+    parser = crew.build_parser()
+    before = parser.parse_args(["--board", "https://boards.example/p/team-a/", "board"])
+    after = parser.parse_args(["board", "--board", "https://boards.example/p/team-a/"])
+    assert before.board == after.board == "https://boards.example/p/team-a/"
+    assert getattr(parser.parse_args(["board"]), "board", None) is None
+
+    try:
+        crew.set_board(after.board)
+        assert crew.HOST == "https://boards.example", crew.HOST
+        assert crew.SLUG == "team-a", crew.SLUG
+        assert crew.DATA == "https://boards.example/api/v1/artifacts/team-a/data", crew.DATA
+        assert crew.BOARD_URL == "https://boards.example/p/team-a/", crew.BOARD_URL
+        assert "boards-example" in crew.cache_path(), crew.cache_path()
+    finally:
+        crew.set_board()  # back to the environment's board for every later test
+
+
+def test_whoami_cache_is_per_board_host():
+    # The login is what the WRITING host stamps, so one cache file shared by two
+    # boards would answer with the other host's account.
+    try:
+        crew.set_board("https://one.example/p/a/")
+        first = crew.cache_path()
+        crew.set_board("https://two.example/p/a/")
+        second = crew.cache_path()
+    finally:
+        crew.set_board()
+    assert first != second, (first, second)
+
+
+def main() -> int:
+    tests = [(name, value) for name, value in sorted(globals().items())
+             if name.startswith("test_") and callable(value)]
+    failures = 0
+    for name, test in tests:
+        try:
+            test()
+        except Exception as error:  # noqa: BLE001 — a test runner reports, it does not classify
+            failures += 1
+            print(f"FAIL {name}: {type(error).__name__}: {error}")
+        else:
+            print(f"ok   {name}")
+    print(f"\n{len(tests) - failures}/{len(tests)} passed")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
