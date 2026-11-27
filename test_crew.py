@@ -464,6 +464,102 @@ def test_start_shows_the_board_seeds_reads_and_writes_status():
         board.stop(); crew.set_board()
 
 
+def test_check_fails_on_unread_inbox_items():
+    board = fakeboard.FakeBoard(); board.start()
+    try:
+        crew.set_board(board.url)
+        board.put("tasks", "ops2", {"title": "t", "owner": "clint@example.com:cat", "status": "doing"})
+        board.put("claims", "ops2", {"agent": "cat", "heartbeat": crew.now_iso()})
+        board.put("board", "20261127T110000000Z.bbbb",
+                  {"agent": "boss", "text": "@cat come here", "created_at": crew.now_iso()})
+        code, out, err = run_crew(["check", "--as", "cat"], board)
+        assert code == 1 and "unread" in err, (code, out, err)
+        # A gate reads the inbox, it does not consume it: no reads row appeared, and the
+        # next `crew inbox` still shows what check refused on.
+        assert board.rows("reads") == {}, board.rows("reads")
+    finally:
+        board.stop(); crew.set_board()
+
+
+def test_check_passes_clean_and_reports_board_down_as_2():
+    # Two pins the plan's sketch left out, both already established in this file: the
+    # refusal goes to stderr (cmd_check's existing style), and --board must be in argv
+    # because crew.main() re-resolves the environment board when the flag is absent —
+    # without it this test would probe the LIVE board (test_inbox_board_down_is_exit_2
+    # documents the same trap).
+    board = fakeboard.FakeBoard(); board.start()
+    try:
+        crew.set_board(board.url)
+        code, out, err = run_crew(["check", "--as", "cat"], board)
+        assert code == 1 and "no live claim" in err, (code, out, err)  # idle agent: 1 with the reason
+        try:
+            with contextlib.redirect_stderr(io.StringIO()) as err2:
+                crew.main(["--board", "https://127.0.0.1:9/", "check", "--as", "cat"])
+        except SystemExit as e:
+            assert e.code == 2 and "unreachable" in err2.getvalue().lower(), (e.code, err2.getvalue())
+        else:
+            raise AssertionError("a board that is down must not pass the check")
+    finally:
+        crew.set_board()
+
+
+def test_check_fails_on_a_stale_working_status_row():
+    # The staleness is the host's `updated_at`, not a field inside the value: `crew
+    # beat --doing` rewrites the status row, so a row stamped 25 minutes ago means
+    # nobody has heartbeated in 25 minutes. `stamp=` pins that host time.
+    board = fakeboard.FakeBoard(); board.start()
+    try:
+        crew.set_board(board.url)
+        board.put("tasks", "ops2", {"title": "t", "owner": "clint@example.com:cat", "status": "doing"})
+        board.put("claims", "ops2", {"agent": "cat", "heartbeat": crew.now_iso()})
+        board.put("status", "clint@example.com:cat",
+                  {"agent": "cat", "state": "working", "doing": "editing", "task": "ops2",
+                   "note": ""}, stamp=ago_iso(25 * 60))
+        # A mid-work agent has a reads row (`crew start` seeds one); without it the owned
+        # task row is inside the baseline lookback and the unread condition fires first.
+        board.put("reads", "clint@example.com:cat",
+                  {"agent": "cat", "login": "clint@example.com", "cursor": crew.now_iso()})
+        code, out, err = run_crew(["check", "--as", "cat"], board)
+        assert code == 1 and "status row" in err and "working" in err, (code, out, err)
+        assert "unread" not in err, err  # the earlier conditions must not have fired
+    finally:
+        board.stop(); crew.set_board()
+
+
+def test_check_fails_on_a_stale_heartbeat():
+    # The check that was already there, pinned: it must still fire before the unread
+    # condition, since a claim whose heartbeat aged out is the more urgent drift.
+    board = fakeboard.FakeBoard(); board.start()
+    try:
+        crew.set_board(board.url)
+        board.put("claims", "ops2", {"agent": "cat", "heartbeat": ago_iso(25 * 60)})
+        board.put("board", "20261127T110000000Z.bbbb",
+                  {"agent": "boss", "text": "@cat come here", "created_at": crew.now_iso()})
+        code, out, err = run_crew(["check", "--as", "cat"], board)
+        assert code == 1 and "heartbeat is stale" in err, (code, out, err)
+        assert "unread" not in err, err
+    finally:
+        board.stop(); crew.set_board()
+
+
+def test_check_passes_when_claim_status_and_inbox_are_current():
+    board = fakeboard.FakeBoard(); board.start()
+    try:
+        crew.set_board(board.url)
+        board.put("tasks", "ops2", {"title": "t", "owner": "clint@example.com:cat", "status": "doing"})
+        board.put("claims", "ops2", {"agent": "cat", "heartbeat": crew.now_iso()})
+        # Written last, so the cursor is at or past every row above it.
+        board.put("reads", "clint@example.com:cat",
+                  {"agent": "cat", "login": "clint@example.com", "cursor": crew.now_iso()})
+        board.put("status", "clint@example.com:cat",
+                  {"agent": "cat", "state": "working", "doing": "editing", "task": "ops2",
+                   "note": ""})
+        code, out, err = run_crew(["check", "--as", "cat"], board)
+        assert code == 0 and "holds ops2" in out and err == "", (code, out, err)
+    finally:
+        board.stop(); crew.set_board()
+
+
 def main() -> int:
     tests = [(name, value) for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]

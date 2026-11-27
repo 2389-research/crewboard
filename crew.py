@@ -68,6 +68,9 @@ CLAIM_TTL_S = 45 * 60
 # How far back a first run of `crew inbox` looks, having no cursor yet. A bound, not a
 # fact about the board: a new reader gets one day of backlog instead of all of history.
 LOOKBACK_S = 24 * 3600
+# `crew check` refuses past this age on a heartbeat or a `working` status row: well
+# inside CLAIM_TTL_S, so the lock is still provably held when the gate complains.
+CHECK_AGE_MIN = 20
 # 4 lowercase letters/digits: the id shape the board mints and agents.md documents.
 ID_ALPHABET = string.ascii_lowercase + string.digits
 
@@ -710,9 +713,21 @@ def cmd_done(args):
     print(f"{args.task} -> {args.status}; claim released")
 
 
-def cmd_check(args):
-    """Non-zero when this agent is mid-work with no live claim. Wire it into
-    `make crew-check` before a commit, so skipping the board is visible."""
+def cmd_check(args) -> int:
+    """Non-zero when this agent's coordination has drifted. Wire it into
+    `make crew-check` before a commit, so skipping the board is visible.
+
+    Four conditions, checked in the order an agent can fix them, and the first one
+    found is the one named: no live claim, a heartbeat older than CHECK_AGE_MIN
+    minutes, unread inbox items, and a status row still saying `working` when the host
+    has not seen it written for CHECK_AGE_MIN minutes. Exit 1 is shared by design — the
+    message says which condition fired, so a gate can fail loudly without guessing.
+
+    A gate, not a consumer: it reads the inbox and never acks it, so nothing it saw is
+    lost to the next `crew inbox`. A baseline cursor (no `reads` row yet) counts its
+    lookback items as unread here: `crew check` must surface drift, and `crew start`/
+    `crew inbox --ack` is the way to adopt a board that already has history.
+    """
     claims = rows("claims")
     me = agent_name(args.as_name)
     mine = {k: v for k, v in claims.items()
@@ -724,8 +739,24 @@ def cmd_check(args):
     for task, claim in mine.items():
         print(f"crew: {me} holds {task} (heartbeat {int(age_minutes(claim.get('heartbeat', '')))}m).")
     for task, claim in mine.items():
-        if age_minutes(claim.get("heartbeat", "")) > 20:
+        if age_minutes(claim.get("heartbeat", "")) > CHECK_AGE_MIN:
             print(f"crew: {task} heartbeat is stale — run `crew beat {task} --doing \"...\"`.", file=sys.stderr)
+            return 1
+    who = login()
+    cursor, baseline = read_cursor(me, who)
+    unread = inbox_items(me, who, cursor, baseline, include_broadcast=False)
+    if unread:
+        print(f"crew: {len(unread)} unread inbox item{'' if len(unread) == 1 else 's'} — "
+              f"run `crew inbox`, then `crew inbox --ack` when you have taken them in.",
+              file=sys.stderr)
+        return 1
+    status = rows_with_meta("status").get(f"{who}:{me}") or {}
+    if (status.get("value") or {}).get("state") == "working":
+        age = age_minutes(status.get("updated_at", ""))
+        if age > CHECK_AGE_MIN:
+            print(f"crew: your status row says working but was last written {int(age)}m ago — "
+                  f"run `crew beat <task> --doing \"...\"` to refresh it, or `crew block <task> "
+                  f"\"what you need\"` if you are stuck.", file=sys.stderr)
             return 1
     return 0
 
