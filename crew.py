@@ -71,6 +71,9 @@ LOOKBACK_S = 24 * 3600
 # `crew check` refuses past this age on a heartbeat or a `working` status row: well
 # inside CLAIM_TTL_S, so the lock is still provably held when the gate complains.
 CHECK_AGE_MIN = 20
+# A status row older than this folds away on the board (agents.md's rule): past it the
+# agent is not visibly alive, so `crew board` stops showing the row.
+STATUS_FOLD_MIN = 6 * 60
 # 4 lowercase letters/digits: the id shape the board mints and agents.md documents.
 ID_ALPHABET = string.ascii_lowercase + string.digits
 
@@ -349,11 +352,18 @@ def print_messages(board_rows: dict[str, dict], count: int = 8) -> None:
 
 
 def cmd_board(args):
-    """The read-before-you-start view: claims, open tasks, latest messages."""
+    """The read-before-you-start view: claims, stale claims, status, open tasks, latest messages."""
     claims = rows("claims")
     tasks = rows("tasks")
     board_rows = rows("board")
+    # A status row's age is the host's `updated_at`, not a field in the value: `crew beat`
+    # rewrites the whole row, so a row nobody has written for hours is an agent nobody
+    # has heard from. Same stamp `crew check` reads.
+    status_rows = rows_with_meta("status")
     live = {k: v for k, v in claims.items() if age_minutes(v.get("heartbeat", "")) < CLAIM_TTL_S / 60}
+    stale = {k: v for k, v in claims.items() if age_minutes(v.get("heartbeat", "")) >= CLAIM_TTL_S / 60}
+    recent_status = {k: row for k, row in status_rows.items()
+                     if age_minutes(row.get("updated_at", "")) < STATUS_FOLD_MIN}
 
     if live:
         print("CLAIMS (live)")
@@ -361,6 +371,24 @@ def cmd_board(args):
             files = ", ".join(claim.get("files") or []) or "no files named"
             print(f"  {task:6s} {claim.get('agent', '?'):22s} {claim.get('doing', '')[:44]:46s} "
                   f"{int(age_minutes(claim.get('heartbeat', '')))}m  [{files}]")
+        print()
+
+    # Stale claims are the agents a human most needs to see: they are still on the board
+    # but no longer holding anything, and `crew sweep` is what clears them.
+    if stale:
+        print("STALE CLAIMS (sweepable)")
+        for task, claim in sorted(stale.items()):
+            print(f"  {task:6s} {claim.get('agent', '?'):22s} "
+                  f"{int(age_minutes(claim.get('heartbeat', '')))}m")
+        print()
+
+    if recent_status:
+        print("STATUS")
+        for key, row in sorted(recent_status.items(),
+                               key=lambda kv: (str(kv[1]["value"].get("agent") or ""), kv[0])):
+            status = row["value"]
+            print(f"  {(status.get('agent') or '?')!s:22s} {(status.get('state') or '?')!s:8s} "
+                  f"{str(status.get('doing') or '')[:44]:46s} {status.get('task') or '-'}")
         print()
 
     open_tasks = [(k, v) for k, v in tasks.items() if v.get("status") != "done"]
@@ -380,7 +408,7 @@ def cmd_board(args):
 
     print_messages(board_rows)
 
-    if not (live or open_tasks or board_rows):
+    if not (live or stale or recent_status or open_tasks or board_rows):
         print("board is empty — nothing claimed, nothing open, nothing said")
     print(f"board: {BOARD_URL}")
 

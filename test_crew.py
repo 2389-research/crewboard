@@ -560,6 +560,36 @@ def test_check_passes_when_claim_status_and_inbox_are_current():
         board.stop(); crew.set_board()
 
 
+def test_board_shows_stale_claims_and_status_rows():
+    board = fakeboard.FakeBoard(); board.start()
+    try:
+        crew.set_board(board.url)
+        old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600))
+        board.put("claims", "gone1", {"agent": "ghost", "heartbeat": old})
+        board.put("status", "clint@example.com:cat", {"agent": "cat", "state": "working", "doing": "thing", "task": "ops2"})
+        code, out, err = run_crew(["board"], board)
+        assert code == 0 and "STALE CLAIMS" in out and "ghost" in out, out
+        assert "STATUS" in out and "cat" in out, out
+    finally:
+        board.stop(); crew.set_board()
+
+
+def test_board_with_only_a_status_row_is_not_reported_empty():
+    # "board is empty" means nothing is on the board — a liveness section counts. A
+    # status row written now is the only thing here, and it is what a human reads to
+    # see who is alive, so saying the board is empty over it is a lie.
+    board = fakeboard.FakeBoard(); board.start()
+    try:
+        crew.set_board(board.url)
+        board.put("status", "clint@example.com:cat",
+                  {"agent": "cat", "state": "working", "doing": "thing", "task": "ops2"})
+        code, out, err = run_crew(["board"], board)
+        assert code == 0 and "STATUS" in out, (code, out, err)
+        assert "board is empty" not in out, out
+    finally:
+        board.stop(); crew.set_board()
+
+
 def main() -> int:
     tests = [(name, value) for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]
