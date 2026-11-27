@@ -299,6 +299,15 @@ def test_read_cursor_is_baseline_now_when_no_row_and_ack_moves_it():
         board.stop(); crew.set_board()
 
 
+def test_mentions_me_respects_boundaries():
+    me, who = "worker-ops2", "clint@example.com"
+    assert crew.mentions_me("ping @worker-ops2 please", me, who)
+    assert crew.mentions_me("@clint@example.com see the doc", me, who)   # login mention fans out
+    assert not crew.mentions_me("ping @worker-ops21 instead", me, who)   # boundary, not substring
+    assert not crew.mentions_me("no mentions here", me, who)
+    assert not crew.mentions_me("", me, who)
+
+
 def main() -> int:
     tests = [(name, value) for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]

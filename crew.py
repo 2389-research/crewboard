@@ -37,6 +37,7 @@ import calendar
 import json
 import os
 import random
+import re
 import string
 import sys
 import time
@@ -136,6 +137,21 @@ def agent_name(explicit: str | None) -> str:
             return os.environ[key]
     session = os.environ.get("PI_INTERCOM_SESSION_ID") or os.environ.get("PI_SESSION_ID") or ""
     return f"session-{session[:6]}" if session else "session"
+
+
+def mentions_me(text: str, me: str, who: str) -> bool:
+    """True when the text names @<me> or @<who> at a word boundary.
+
+    A login mention fans out to every agent on that login (matching is per-text,
+    not per-agent), so both targets are searched. The trailing lookahead is the
+    boundary: `\\b` fails after the `.com` of an email login, and would let
+    `@worker-ops21` match `@worker-ops2`. An empty target is skipped — it would
+    otherwise match any bare `@`.
+    """
+    for target in (me, who):
+        if target and re.search(rf"@{re.escape(target)}(?![a-z0-9_.-])", text):
+            return True
+    return False
 
 
 def login() -> str:
