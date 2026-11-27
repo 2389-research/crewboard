@@ -265,6 +265,40 @@ def test_fake_board_serves_the_row_api_end_to_end():
         crew.set_board()
 
 
+def test_rows_with_meta_carries_the_host_stamps():
+    board = fakeboard.FakeBoard(); board.start()
+    try:
+        crew.set_board(board.url)
+        board.put("tasks", "ops2", {"title": "t"}, updated_by="clint@example.com", stamp="2026-11-27T10:00:00Z")
+        meta = crew.rows_with_meta("tasks")["ops2"]
+        assert meta["value"]["title"] == "t" and meta["updated_at"] == "2026-11-27T10:00:00Z"
+        assert meta["updated_by"] == "clint@example.com"
+    finally:
+        board.stop(); crew.set_board()
+
+def test_row_stamp_prefers_created_at_for_messages_and_falls_back_to_updated_at():
+    assert crew.row_stamp({"created_at": "2026-11-27T00:00:00Z"}, {"updated_at": "2026-11-27T09:00:00Z"}) == "2026-11-27T00:00:00Z"
+    assert crew.row_stamp({}, {"updated_at": "2026-11-27T09:00:00Z"}) == "2026-11-27T09:00:00Z"
+    assert crew.row_stamp({}, {}) == ""
+
+def test_row_stamp_tolerates_nanoseconds_and_junk():
+    assert crew.row_stamp({"created_at": "2026-11-27T00:00:00.605888766Z"}, {}) != ""
+    assert crew.row_stamp({"created_at": "junk"}, {"updated_at": "also junk"}) == ""
+
+def test_read_cursor_is_baseline_now_when_no_row_and_ack_moves_it():
+    board = fakeboard.FakeBoard(); board.start()
+    try:
+        crew.set_board(board.url)
+        cursor, baseline = crew.read_cursor("cat", "clint@example.com")
+        assert baseline and abs(crew.parse_iso(cursor) - time.time()) < 60
+        crew.ack_cursor("cat", "clint@example.com")
+        cursor2, baseline2 = crew.read_cursor("cat", "clint@example.com")
+        assert not baseline2 and crew.parse_iso(cursor2) >= crew.parse_iso(cursor) - 1
+        assert crew.rows("reads")["clint@example.com:cat"]["agent"] == "cat"
+    finally:
+        board.stop(); crew.set_board()
+
+
 def main() -> int:
     tests = [(name, value) for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]

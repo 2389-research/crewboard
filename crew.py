@@ -62,6 +62,9 @@ BOARD_URL = ""
 # A claim is live while its heartbeat is younger than this. After it, the claim is
 # stale: another agent may take the work, and `crew sweep` clears it.
 CLAIM_TTL_S = 45 * 60
+# How far back a first run of `crew inbox` looks, having no cursor yet. A bound, not a
+# fact about the board: a new reader gets one day of backlog instead of all of history.
+LOOKBACK_S = 24 * 3600
 # 4 lowercase letters/digits: the id shape the board mints and agents.md documents.
 ID_ALPHABET = string.ascii_lowercase + string.digits
 
@@ -185,6 +188,65 @@ def rows(collection: str) -> dict[str, dict]:
     answer = call("GET", f"{DATA}/{collection}")
     items = answer.get("items") or []
     return {item["key"]: (item.get("value") or {}) for item in items}
+
+
+def rows_with_meta(collection: str) -> dict[str, dict]:
+    """Every row of a collection with the host's envelope, keyed by row key.
+
+    Key -> ``{"value": dict, "updated_at": str, "updated_by": str}``. `rows()` drops
+    those stamps, which is right for claim and task state (the value carries its own
+    heartbeat) but wrong for the inbox: unread means "row time > my read cursor", and
+    for a row that never dated itself the host's `updated_at` is the only time there is.
+    Raises BoardUnreachable.
+    """
+    answer = call("GET", f"{DATA}/{collection}")
+    items = answer.get("items") or []
+    return {item["key"]: {"value": item.get("value") or {},
+                          "updated_at": item.get("updated_at", ""),
+                          "updated_by": item.get("updated_by", "")}
+            for item in items}
+
+
+def row_stamp(value: dict, meta: dict) -> str:
+    """When the row happened, as an ISO stamp for comparing to a cursor; "" if undateable.
+
+    `created_at` first: it is the author's intent and survives a later edit (a message
+    keeps the time it was said, not the time it last changed). The host's `updated_at`
+    is the fallback for rows that never carried one — a task row rewritten by a status
+    change. Junk falls through to "", which callers must treat as old, never as new:
+    an unreadable stamp must not make a row permanently unreadable-but-unread.
+    """
+    for candidate in (value.get("created_at"), meta.get("updated_at")):
+        if parse_iso(candidate or ""):
+            return candidate
+    return ""
+
+
+def read_cursor(me: str, who: str) -> tuple[str, bool]:
+    """This agent's inbox cursor and whether it is a baseline: ``(cursor_iso, baseline)``.
+
+    The cursor is a board row in the additive `reads` collection, keyed `login:agent`,
+    so it follows a person across machines instead of living in one checkout.
+
+    No row, or a row whose cursor does not parse, is a first run: the cursor is now and
+    baseline is True, which tells the caller to show a bounded lookback (LOOKBACK_S)
+    rather than every row ever written. Read-only on purpose — only `ack_cursor`
+    writes, so `crew inbox` can peek without marking anything read.
+    """
+    cursor = (rows("reads").get(f"{who}:{me}") or {}).get("cursor") or ""
+    return (cursor, False) if parse_iso(cursor) else (now_iso(), True)
+
+
+def ack_cursor(me: str, who: str) -> None:
+    """Mark `me`'s inbox read up to now, by rewriting that agent's `reads` row.
+
+    The row is read first and updated rather than replaced, because the host replaces a
+    row wholesale: anything else a reader keeps there would be lost by a bare PUT.
+    """
+    key = f"{who}:{me}"
+    row = dict(rows("reads").get(key) or {})
+    row.update({"agent": me, "login": who, "cursor": now_iso()})
+    put("reads", key, row)
 
 
 def put(collection: str, key: str, value: dict):
