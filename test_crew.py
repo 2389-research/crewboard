@@ -22,6 +22,27 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import crew  # noqa: E402  (the script under test sits beside this test)
+import fakeboard  # noqa: E402  (in-process board: the row API without a live host)
+
+
+def run_crew(argv, board):
+    """Run crew.main() against the fake board, capturing output and exit code.
+    Returns (code, stdout, stderr). Defined once, reused by every later task.
+
+    --board is pinned in argv on purpose: crew.main() calls set_board(--board),
+    and set_board(None) re-resolves the environment/default board — the LIVE one.
+    Without the pin this helper would read and write production."""
+    crew.set_board(board.url)
+    assert crew.BOARD_URL.startswith(board.url), crew.BOARD_URL
+    out, err = io.StringIO(), io.StringIO()
+    code = 0
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            crew.main(["--board", board.url, *argv])
+    except SystemExit as e:
+        code = e.code or 0
+    assert crew.BOARD_URL.startswith(board.url), f"crew.main() left the fake board: {crew.BOARD_URL}"
+    return code, out.getvalue(), err.getvalue()
 
 
 def in_zone(zone: str, call):
@@ -205,6 +226,21 @@ def test_whoami_cache_is_per_board_host():
     finally:
         crew.set_board()
     assert first != second, (first, second)
+
+
+def test_fake_board_serves_the_row_api_end_to_end():
+    board = fakeboard.FakeBoard()
+    board.start()
+    try:
+        crew.set_board(board.url)
+        assert crew.login() == "clint@example.com"
+        crew.put("board", "20261127T000000000Z.aaaa", {"agent": "cat", "text": "hi", "created_at": "2026-11-27T00:00:00Z"})
+        assert crew.rows("board")["20261127T000000000Z.aaaa"]["text"] == "hi"
+        crew.delete("board", "20261127T000000000Z.aaaa")
+        assert crew.rows("board") == {}
+    finally:
+        board.stop()
+        crew.set_board()
 
 
 def main() -> int:

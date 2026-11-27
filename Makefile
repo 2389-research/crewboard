@@ -4,5 +4,5 @@
 .PHONY: test
 
 test:
-	python3 -m py_compile crew.py test_crew.py
+	python3 -m py_compile crew.py test_crew.py fakeboard.py
 	python3 test_crew.py
