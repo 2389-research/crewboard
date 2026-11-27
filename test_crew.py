@@ -445,6 +445,25 @@ def test_inbox_shows_replies_and_broadcasts_only_when_asked():
         board.stop(); crew.set_board()
 
 
+def test_start_shows_the_board_seeds_reads_and_writes_status():
+    board = fakeboard.FakeBoard(); board.start()
+    try:
+        crew.set_board(board.url)
+        board.put("tasks", "opn1", {"title": "free work", "owner": "", "status": "backlog", "priority": 1})
+        board.put("tasks", "tkn2", {"title": "taken work", "owner": "clint@example.com:other", "status": "doing", "priority": 1})
+        code, out, err = run_crew(["start", "--as", "newbie"], board)
+        assert code == 0 and "free work" in out and "taken work" not in out, out
+        # run_crew restores the environment board in its finally, which on this machine is
+        # the LIVE one: re-point at the fake before reading state back through crew.
+        crew.set_board(board.url)
+        assert crew.BOARD_URL.startswith(board.url), crew.BOARD_URL
+        assert crew.rows("status")["clint@example.com:newbie"]["state"] == "working"
+        _, baseline = crew.read_cursor("newbie", "clint@example.com")
+        assert not baseline, "start must seed the reads row"
+    finally:
+        board.stop(); crew.set_board()
+
+
 def main() -> int:
     tests = [(name, value) for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]

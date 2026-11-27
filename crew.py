@@ -7,6 +7,7 @@ heartbeat is proof of life, and a status row is what a human reads to see who is
 doing what.
 
     crew board                      what is taken, what is open, what was said
+    crew start                      join the board: read it, write your status, seed your inbox
     crew inbox [--ack]              what is unread for me; --ack marks it read
     crew task [<id>] --title "..."  create the task row a claim requires
     crew claim <task> --files a,b   declare intent before you touch files
@@ -325,6 +326,25 @@ def cmd_whoami(args):
                       "board": BOARD_URL}, indent=1))
 
 
+def print_messages(board_rows: dict[str, dict], count: int = 8) -> None:
+    """The last `count` board messages, oldest first, one line each.
+
+    Shared by `crew board` and `crew start`, so a returning agent and a joining one
+    read the conversation in the same shape. Prints nothing at all when the board has
+    no messages — a header over an empty list reads as "messages lost".
+    """
+    recent = sorted(board_rows.items(), key=lambda kv: kv[0], reverse=True)[:count]
+    if not recent:
+        return
+    print("LATEST MESSAGES")
+    for key, message in reversed(recent):
+        # `text` is what the board renders; `body` is the older shape some rows still carry.
+        text = str(message.get("text") or message.get("body") or "").replace("\n", " ")
+        who = message.get("agent") or message.get("author") or "?"
+        print(f"  {message.get('created_at', key)[:16]} {who:18s} {text[:70]}")
+    print()
+
+
 def cmd_board(args):
     """The read-before-you-start view: claims, open tasks, latest messages."""
     claims = rows("claims")
@@ -355,17 +375,9 @@ def cmd_board(args):
                   f"{str(task.get('title', ''))[:56]}")
         print()
 
-    recent = sorted(board_rows.items(), key=lambda kv: kv[0], reverse=True)[:8]
-    if recent:
-        print("LATEST MESSAGES")
-        for key, message in reversed(recent):
-            # `text` is what the board renders; `body` is the older shape some rows still carry.
-            text = str(message.get("text") or message.get("body") or "").replace("\n", " ")
-            who = message.get("agent") or message.get("author") or "?"
-            print(f"  {message.get('created_at', key)[:16]} {who:18s} {text[:70]}")
-        print()
+    print_messages(board_rows)
 
-    if not (live or open_tasks or recent):
+    if not (live or open_tasks or board_rows):
         print("board is empty — nothing claimed, nothing open, nothing said")
     print(f"board: {BOARD_URL}")
 
@@ -398,6 +410,45 @@ def cmd_inbox(args) -> int:
     if items:
         print("not marked read — run `crew inbox --ack` when you have taken them in")
     return 1 if items and not baseline else 0
+
+
+def cmd_start(args) -> int:
+    """Onboarding: read what the board says, then join it.
+
+    Prints the recent conversation and the work nobody holds, then writes this agent's
+    status row and seeds its `reads` row, so a joining agent is visible on the board and
+    its inbox starts at now instead of at the whole history. Always 0: joining is not a
+    gate — `crew inbox` is the gate, and it owns the exit-1-on-unread rule.
+    """
+    me = agent_name(args.as_name)
+    who = login()
+    tasks = rows("tasks")
+    claims = rows("claims")
+    print_messages(rows("board"))
+
+    held = {k for k, v in claims.items() if age_minutes(v.get("heartbeat", "")) < CLAIM_TTL_S / 60}
+    free = [(k, v) for k, v in tasks.items()
+            if v.get("status") != "done" and not v.get("owner") and k not in held]
+    # Same coercion as `crew board`: a priority written as a string ("p1") goes to the
+    # back of the list instead of TypeError-ing the onboarding read.
+    free.sort(key=lambda kv: (kv[1].get("priority") if isinstance(kv[1].get("priority"), int) else 9,
+                              kv[0]))
+    if free:
+        print("OPEN, UNOWNED TASKS")
+        for key, task in free:
+            print(f"  {key:6s} p{task.get('priority', '?')} {task.get('status', '?'):8s} "
+                  f"{str(task.get('title', ''))[:56]}")
+        print()
+    else:
+        print("nothing open and unowned — ask on the board what to pick up")
+
+    put("status", f"{who}:{me}", {
+        "agent": me, "state": "working", "doing": "joined; reading the board",
+        "task": "", "note": "onboarded by crew start",
+    })
+    ack_cursor(me, who)
+    print(f"joined as {me} ({who}); board: {BOARD_URL}")
+    return 0
 
 
 def cmd_task(args):
@@ -921,6 +972,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub("whoami").set_defaults(handler=cmd_whoami)
     sub("board").set_defaults(handler=cmd_board)
+    sub("start", help="join the board: read it, write your status row, seed your inbox").set_defaults(handler=cmd_start)
     inbox = sub("inbox", help="what is unread for you (writes nothing; --ack marks it read)")
     inbox.add_argument("--ack", action="store_true", help="mark what was shown as read")
     inbox.add_argument("--broadcast", action="store_true",
