@@ -467,6 +467,96 @@ def say_on(task: str | None, text: str, me: str):
         put("board", message_key(), {"agent": me, "text": text, "created_at": stamp})
 
 
+def inbox_items(me: str, who: str, cursor: str, baseline: bool,
+                include_broadcast: bool = False) -> list[dict]:
+    """The rows that are for `me`, oldest first: what `crew inbox` shows.
+
+    One item is ``{"kind", "collection", "key", "stamp", "task", "text"}``. `kind`
+    says why it is here — a `mention` of @me or @who, a `reply` to a message I wrote, a
+    `comment` on a task I claim or own, a `task-change` on such a task, or a plain
+    `broadcast` (only when asked for) — and `task` is the task id, "" for board rows.
+
+    Unread means `stamp > cursor`. A baseline run has no cursor yet, so it shows the
+    last LOOKBACK_S instead of all of history. Stamps are compared through `parse_iso`,
+    never as strings: they arrive in mixed shapes (nanoseconds or not) and string order
+    is not time order. A stamp that does not parse is 0 — old, never new.
+
+    Claims are read only to learn which tasks are mine: every heartbeat rewrites that
+    row, so diffing claims would report one claim as unread forever. The task rows are
+    diffed instead, by the host's `updated_at` — see the note on the task loop below.
+    """
+    threshold = time.time() - LOOKBACK_S if baseline else parse_iso(cursor)
+    board_rows = rows_with_meta("board")
+    comments = rows_with_meta("task-comments")
+    tasks = rows_with_meta("tasks")
+
+    mine_tasks = {task_id for task_id, claim in rows("claims").items()
+                  if claim.get("agent") == me
+                  and age_minutes(claim.get("heartbeat", "")) < CLAIM_TTL_S / 60}
+    for task_id, meta in tasks.items():
+        owner = str(meta["value"].get("owner") or "")
+        if owner and owner in (who, f"{who}:{me}"):
+            mine_tasks.add(task_id)
+
+    def replies_to_me(value: dict) -> bool:
+        """A board row replying to a message I wrote, by its `reply_to` key."""
+        target = (board_rows.get(str(value.get("reply_to") or "")) or {}).get("value") or {}
+        author = str(target.get("agent") or target.get("author") or "")
+        return bool(author) and author == me
+
+    items: list[dict] = []
+    for key, meta in board_rows.items():
+        value = meta["value"]
+        stamp = row_stamp(value, meta)
+        if parse_iso(stamp) <= threshold:
+            continue
+        # `text` is what the board renders; `body` is the older shape some rows carry.
+        text = str(value.get("text") or value.get("body") or "")
+        if mentions_me(text, me, who):
+            kind = "mention"
+        elif replies_to_me(value):
+            kind = "reply"
+        elif include_broadcast:
+            kind = "broadcast"
+        else:
+            continue
+        items.append({"kind": kind, "collection": "board", "key": key,
+                      "stamp": stamp, "task": "", "text": text})
+
+    for key, meta in comments.items():
+        value = meta["value"]
+        stamp = row_stamp(value, meta)
+        if parse_iso(stamp) <= threshold:
+            continue
+        text = str(value.get("text") or value.get("body") or "")
+        # The key is `<taskid>.<stamp>.<rand>`, so its first segment is the task id
+        # even for a row that never wrote the field.
+        task_id = str(value.get("task") or key.split(".", 1)[0])
+        if mentions_me(text, me, who):
+            kind = "mention"
+        elif task_id in mine_tasks:
+            kind = "comment"
+        else:
+            continue
+        items.append({"kind": kind, "collection": "task-comments", "key": key,
+                      "stamp": stamp, "task": task_id, "text": text})
+
+    for key, meta in tasks.items():
+        # A task row keeps its `created_at` for life, so the host's `updated_at` is the
+        # change time: `row_stamp`'s created_at-first preference is for messages (Task
+        # 2's brief), and would otherwise hide every change to a task older than the
+        # cursor — a task moved to review would never reach the inbox.
+        stamp = meta["updated_at"]
+        if key not in mine_tasks or parse_iso(stamp) <= threshold:
+            continue
+        items.append({"kind": "task-change", "collection": "tasks", "key": key,
+                      "stamp": stamp, "task": key,
+                      "text": str(meta["value"].get("title") or "")})
+
+    items.sort(key=lambda item: parse_iso(item["stamp"]))  # stable: ties keep board order
+    return items
+
+
 def cmd_say(args):
     me = agent_name(args.as_name)
     say_on(args.task, args.text, me)

@@ -308,6 +308,50 @@ def test_mentions_me_respects_boundaries():
     assert not crew.mentions_me("", me, who)
 
 
+def test_inbox_selection_finds_mentions_comments_and_task_changes():
+    board = fakeboard.FakeBoard(); board.start()
+    try:
+        crew.set_board(board.url)
+        board.put("tasks", "ops2", {"title": "t", "owner": "clint@example.com:cat", "status": "doing"},
+                  stamp="2026-11-27T10:00:00Z")
+        board.put("claims", "ops2", {"agent": "cat", "heartbeat": "2026-11-27T10:00:00Z"}, stamp="2026-11-27T10:00:00Z")
+        board.put("board", "20261127T100100000Z.aaaa",
+                  {"agent": "boss", "text": "cat: ping @cat", "created_at": "2026-11-27T10:01:00Z"})
+        board.put("task-comments", "ops2.20261127T100200000Z.bbbb",
+                  {"task": "ops2", "agent": "reviewer", "text": "looks wrong", "created_at": "2026-11-27T10:02:00Z"})
+        board.put("board", "20261127T100300000Z.cccc",
+                  {"agent": "boss", "text": "general news", "created_at": "2026-11-27T10:03:00Z"})
+        items = crew.inbox_items("cat", "clint@example.com", "2026-11-27T09:00:00Z", baseline=False)
+        kinds = [(i["kind"], i["task"] or i["collection"]) for i in items]
+        assert ("mention", "board") in kinds and ("comment", "ops2") in kinds, kinds
+        assert ("task-change", "ops2") in kinds, kinds            # task row rewritten at 10:00 > cursor
+        assert all(i["kind"] != "broadcast" for i in items), kinds  # plain message stays out
+        assert [i["stamp"] for i in items] == sorted(i["stamp"] for i in items)
+    finally:
+        board.stop(); crew.set_board()
+
+def test_inbox_ignores_heartbeat_only_claim_rewrites():
+    board = fakeboard.FakeBoard(); board.start()
+    try:
+        crew.set_board(board.url)
+        board.put("claims", "ops2", {"agent": "cat", "heartbeat": "2026-11-27T11:00:00Z"}, stamp="2026-11-27T11:00:00Z")
+        items = crew.inbox_items("cat", "clint@example.com", "2026-11-27T09:00:00Z", baseline=False)
+        assert items == [], items
+    finally:
+        board.stop(); crew.set_board()
+
+def test_inbox_baseline_shows_only_the_lookback_window():
+    board = fakeboard.FakeBoard(); board.start()
+    try:
+        crew.set_board(board.url)
+        old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3 * 24 * 3600))
+        board.put("board", "20261124T000000000Z.aaaa", {"agent": "boss", "text": "@cat old", "created_at": old})
+        items = crew.inbox_items("cat", "clint@example.com", "", baseline=True)
+        assert items == [], items  # three days old is outside the 24h baseline window
+    finally:
+        board.stop(); crew.set_board()
+
+
 def main() -> int:
     tests = [(name, value) for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]
