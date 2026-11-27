@@ -158,11 +158,14 @@ def mentions_me(text: str, me: str, who: str) -> bool:
     A login mention fans out to every agent on that login (matching is per-text,
     not per-agent), so both targets are searched. The trailing lookahead is the
     boundary: `\\b` fails after the `.com` of an email login, and would let
-    `@worker-ops21` match `@worker-ops2`. An empty target is skipped — it would
-    otherwise match any bare `@`.
+    `@worker-ops21` match `@worker-ops2`. A name character (`[A-Za-z0-9_@-]`) after the
+    target keeps the name going, so `@clint@example.comX` is a different name. A `.` is
+    allowed only as sentence punctuation — `ping @worker-ops2.` — and not when a word
+    follows it, which is why `@worker-ops2.txt` is no mention. An empty target is
+    skipped — it would otherwise match any bare `@`.
     """
     for target in (me, who):
-        if target and re.search(rf"@{re.escape(target)}(?![a-z0-9_.-])", text):
+        if target and re.search(rf"@{re.escape(target)}(?![A-Za-z0-9_@-]|\.\w)", text):
             return True
     return False
 
@@ -262,7 +265,15 @@ def read_cursor(me: str, who: str) -> tuple[str, bool]:
     rather than every row ever written. Read-only on purpose — only `ack_cursor`
     writes, so `crew inbox` can peek without marking anything read.
     """
-    cursor = (rows("reads").get(f"{who}:{me}") or {}).get("cursor") or ""
+    try:
+        row = rows("reads").get(f"{who}:{me}") or {}
+    except SystemExit as e:
+        # The live host may 404 a collection nobody has written yet ("collections appear
+        # on first write"): that is a first run, not a dead board. Anything else raises.
+        if "-> 404:" not in str(e):
+            raise
+        row = {}
+    cursor = row.get("cursor") or ""
     return (cursor, False) if parse_iso(cursor) else (now_iso(), True)
 
 
@@ -630,6 +641,8 @@ def inbox_items(me: str, who: str, cursor: str, baseline: bool,
         stamp = row_stamp(value, meta)
         if parse_iso(stamp) <= threshold:
             continue
+        if str(value.get("agent") or value.get("author") or "") == me:
+            continue  # your own actions are not news to you (a broadcast echo included)
         # `text` is what the board renders; `body` is the older shape some rows carry.
         text = str(value.get("text") or value.get("body") or "")
         if mentions_me(text, me, who):
@@ -649,6 +662,8 @@ def inbox_items(me: str, who: str, cursor: str, baseline: bool,
         stamp = row_stamp(value, meta)
         if parse_iso(stamp) <= threshold:
             continue
+        if str(value.get("agent") or value.get("author") or "") == me:
+            continue  # your own actions are not news to you ("claimed by me" and the like)
         text = str(value.get("text") or value.get("body") or "")
         # The key is `<taskid>.<stamp>.<rand>`, so its first segment is the task id
         # even for a row that never wrote the field.
@@ -671,6 +686,8 @@ def inbox_items(me: str, who: str, cursor: str, baseline: bool,
         stamp = meta["updated_at"]
         if key not in mine_tasks or parse_iso(stamp) <= threshold:
             continue
+        if meta.get("updated_by") == who:
+            continue  # your own actions are not news to you (claim/done rewrite the task)
         items.append({"kind": "task-change", "collection": "tasks", "key": key,
                       "stamp": stamp, "task": key,
                       "text": str(meta["value"].get("title") or ""),
@@ -727,24 +744,34 @@ def cmd_while(args) -> int:
     seconds (BEAT_INTERVAL_S by default, well inside CLAIM_TTL_S) until the child exits,
     then returns the child's exit code — a long build needs no `crew beat` calls in the
     middle of it. Being inside the wrapper is the proof of life; nothing is released on
-    the way out, because the claim outlives the wrapper by design. Ctrl-C terminates the
-    child and then re-raises, so the interrupt still stops the run.
+    the way out, because the claim outlives the wrapper by design. While keeps both the
+    claim and this agent's status row provably alive, so a long run does not trip
+    `crew check`'s stale-status gate. Ctrl-C terminates the child and then re-raises, so
+    the interrupt still stops the run.
 
     If the claim cannot be refreshed mid-loop — the board stopped answering, or the claim
     row is gone — the child is terminated and the error propagates: work must not outlive
     proof that it is claimed.
     """
     me = agent_name(args.as_name)
+    # The claim's own `doing` is what every beat writes into the status row, so one read
+    # here is enough to keep that row fresh for the whole run.
+    claim = rows("claims").get(args.task) or {}
+    claim_doing = str(claim.get("doing") or "") or None
     proc = subprocess.Popen(args.command)
     try:
         while True:
             try:
                 return proc.wait(timeout=args.every)
             except subprocess.TimeoutExpired:
-                beat_claim(args.task, me, None)
+                beat_claim(args.task, me, claim_doing)
     except (KeyboardInterrupt, SystemExit, BoardUnreachable):
         proc.terminate()
-        proc.wait()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()  # a child that ignores SIGTERM must not hang the shell
+            proc.wait()
         raise
 
 

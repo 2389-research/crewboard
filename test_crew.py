@@ -299,11 +299,39 @@ def test_read_cursor_is_baseline_now_when_no_row_and_ack_moves_it():
         board.stop(); crew.set_board()
 
 
+def test_read_cursor_tolerates_a_404ing_collection():
+    # The fake answers 200-empty for a collection nobody wrote; the live host is allowed
+    # to 404 it ("collections appear on first write"), which is a first run, not a dead board.
+    real_rows = crew.rows
+    try:
+        def missing(collection):
+            raise SystemExit(f"crew: GET {crew.DATA}/{collection} -> 404: no such collection")
+        crew.rows = missing
+        cursor, baseline = crew.read_cursor("cat", "clint@example.com")
+        assert baseline and abs(crew.parse_iso(cursor) - time.time()) < 60
+
+        def broken(collection):
+            raise SystemExit(f"crew: GET {crew.DATA}/{collection} -> 500: boom")
+        crew.rows = broken
+        try:
+            crew.read_cursor("cat", "clint@example.com")
+        except SystemExit as e:
+            assert "-> 500:" in str(e), e
+        else:
+            raise AssertionError("a non-404 board failure must not look like a first run")
+    finally:
+        crew.rows = real_rows
+
+
 def test_mentions_me_respects_boundaries():
     me, who = "worker-ops2", "clint@example.com"
     assert crew.mentions_me("ping @worker-ops2 please", me, who)
     assert crew.mentions_me("@clint@example.com see the doc", me, who)   # login mention fans out
     assert not crew.mentions_me("ping @worker-ops21 instead", me, who)   # boundary, not substring
+    assert crew.mentions_me("ping @worker-ops2.", me, who)               # ordinary prose ends with a period
+    assert crew.mentions_me("@clint@example.com.", me, who)              # and so does a login mention
+    assert not crew.mentions_me("see @worker-ops2.txt", me, who)         # a dotted suffix is a name, not a sentence end
+    assert not crew.mentions_me("@clint@example.comX", me, who)          # case is part of the boundary too
     assert not crew.mentions_me("no mentions here", me, who)
     assert not crew.mentions_me("", me, who)
 
@@ -339,6 +367,26 @@ def test_inbox_ignores_heartbeat_only_claim_rewrites():
         assert items == [], items
     finally:
         board.stop(); crew.set_board()
+
+def test_inbox_skips_own_rows_even_when_broadcasting():
+    # Your own actions are not news to you: a message you posted — or the "claimed by me"
+    # comment and task rewrite that `crew claim` writes — must not come back as unread.
+    board = fakeboard.FakeBoard(); board.start()
+    try:
+        crew.set_board(board.url)
+        stamp = ago_iso(120)
+        board.put("board", board_key(stamp, "mine"),
+                  {"agent": "cat", "text": "@cat note to self", "created_at": stamp},
+                  updated_by="clint@example.com")
+        board.put("board", board_key(stamp, "bbbb"),
+                  {"agent": "boss", "text": "general news", "created_at": stamp},
+                  updated_by="boss@example.com")
+        items = crew.inbox_items("cat", "clint@example.com", ago_iso(3600), baseline=False,
+                                 include_broadcast=True)
+        assert [i["key"] for i in items] == [board_key(stamp, "bbbb")], items
+    finally:
+        board.stop(); crew.set_board()
+
 
 def test_inbox_baseline_shows_only_the_lookback_window():
     board = fakeboard.FakeBoard(); board.start()
@@ -560,6 +608,27 @@ def test_check_passes_when_claim_status_and_inbox_are_current():
         board.stop(); crew.set_board()
 
 
+def test_check_passes_after_a_fresh_claim():
+    # The doctrine loop start -> claim -> check must pass its own gate. `crew claim`
+    # rewrites the task row and posts a "claimed by me" comment; both are authored by
+    # this agent, so they are not unread, and the claim it writes refreshes the status row.
+    board = fakeboard.FakeBoard(); board.start()
+    try:
+        crew.set_board(board.url)
+        board.put("tasks", "ops2", {"title": "t", "owner": "", "status": "backlog", "priority": 2})
+        code, out, err = run_crew(["start", "--as", "cat"], board)
+        assert code == 0, (code, out, err)
+        # The cursor is whole seconds, so a claim in the same second as `start` would look
+        # read even without the fix: cross the boundary to make the echoes genuinely later.
+        time.sleep(1.1)
+        code, out, err = run_crew(["claim", "ops2", "--files", "crew.py", "--as", "cat"], board)
+        assert code == 0 and "claimed ops2" in out, (code, out, err)
+        code, out, err = run_crew(["check", "--as", "cat"], board)
+        assert code == 0 and "holds ops2" in out, (code, out, err)
+    finally:
+        board.stop(); crew.set_board()
+
+
 def test_board_shows_stale_claims_and_status_rows():
     board = fakeboard.FakeBoard(); board.start()
     try:
@@ -602,6 +671,29 @@ def test_while_beats_during_a_long_child_and_returns_its_exit_code():
         # the LIVE one: read the fake's store directly instead of through crew.
         age = crew.age_minutes(board.rows("claims")["ops2"]["value"]["heartbeat"])
         assert age < 1, age  # the heartbeat was refreshed while sleep ran
+    finally:
+        board.stop(); crew.set_board()
+
+
+def test_while_keeps_the_status_row_fresh():
+    # A wrapped run long enough to matter also has to keep the status row provably alive:
+    # `crew check` fails an agent whose row says working but was last written 20+ minutes
+    # ago, so a correct 40-minute run must not trip it. The beats write the claim's `doing`
+    # back into the status row, which is what re-stamps it.
+    board = fakeboard.FakeBoard(); board.start()
+    try:
+        crew.set_board(board.url)
+        board.put("tasks", "ops2", {"title": "t", "owner": "clint@example.com:cat", "status": "doing"})
+        board.put("claims", "ops2", {"agent": "cat", "doing": "running the long build",
+                                     "heartbeat": ago_iso(60)})
+        board.put("status", "clint@example.com:cat",
+                  {"agent": "cat", "state": "working", "doing": "old work", "task": "ops2",
+                   "note": ""}, stamp=ago_iso(25 * 60))
+        code, out, err = run_crew(["while", "ops2", "--every", "1", "--as", "cat", "--", "sleep", "2"], board)
+        assert code == 0, (code, out, err)
+        status = board.rows("status")["clint@example.com:cat"]
+        assert crew.age_minutes(status["updated_at"]) < 2, status  # re-stamped during the run
+        assert status["value"]["doing"] == "running the long build", status
     finally:
         board.stop(); crew.set_board()
 

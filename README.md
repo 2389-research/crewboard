@@ -139,7 +139,9 @@ Exit codes: `0` success · `1` refused (no live claim, live claim held by someon
 else, missing task, unread inbox) · `2` board unreachable. Unread inbox shares code
 1 with a refusal: `crew inbox` exits 1 while anything new is for you (a first run is
 a baseline and exits 0), and `crew check` exits 1 naming whichever gate fired, so a
-hook fails loudly without parsing stderr.
+hook fails loudly without parsing stderr. Rows you wrote yourself — the claim and done
+echoes on the task, and your own messages — are not unread for you, so the
+start → claim → check loop passes its own gate.
 
 ## Files
 
