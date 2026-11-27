@@ -12,6 +12,7 @@ doing what.
     crew task [<id>] --title "..."  create the task row a claim requires
     crew claim <task> --files a,b   declare intent before you touch files
     crew beat <task> --doing "..."  heartbeat + progress (every milestone)
+    crew while <task> -- <cmd>      keep the heartbeat fresh while a command runs
     crew say [-t <task>] "text"     post to the board, optionally on a task
     crew done <task> --note "..."   release the claim, mark the task for review
     crew block <task> "what I need" mark blocked and say what you need
@@ -41,6 +42,7 @@ import os
 import random
 import re
 import string
+import subprocess
 import sys
 import time
 import urllib.error
@@ -65,6 +67,9 @@ BOARD_URL = ""
 # A claim is live while its heartbeat is younger than this. After it, the claim is
 # stale: another agent may take the work, and `crew sweep` clears it.
 CLAIM_TTL_S = 45 * 60
+# How often `crew while` refreshes a claim's heartbeat under a long command: well inside
+# CLAIM_TTL_S, so a claim never goes stale while the command it wraps is still running.
+BEAT_INTERVAL_S = 300
 # How far back a first run of `crew inbox` looks, having no cursor yet. A bound, not a
 # fact about the board: a new reader gets one day of backlog instead of all of history.
 LOOKBACK_S = 24 * 3600
@@ -681,25 +686,66 @@ def cmd_say(args):
     print(f"said{' on ' + args.task if args.task else ''} as {me}")
 
 
-def cmd_beat(args):
-    claims = rows("claims")
-    claim = claims.get(args.task)
+def beat_claim(task: str, me: str, doing: str | None = None, *, force: bool = False,
+               state: str = "working", note: str = "") -> str:
+    """Refresh `task`'s heartbeat as `me`; with `doing`, rewrite this agent's status row too.
+
+    Shared by `crew beat` and `crew while`, so a claim is kept alive one way. Returns the
+    stamp written, which is what `crew beat` prints. `force` takes a claim another agent
+    holds (`crew beat --force`). Raises SystemExit with `crew beat`'s refusal when there
+    is no claim row or the claim is not ours, and BoardUnreachable when the board does not
+    answer: a heartbeat that did not land is not proof of life.
+    """
+    claim = rows("claims").get(task)
     if claim is None:
-        raise SystemExit(f"crew: {args.task} has no claim row — run `crew claim {args.task} --files ...` first.")
-    me = agent_name(args.as_name)
-    if claim.get("agent") != me and not args.force:
-        raise SystemExit(f"crew: {args.task} is claimed by {claim.get('agent')}, not {me}.")
+        raise SystemExit(f"crew: {task} has no claim row — run `crew claim {task} --files ...` first.")
+    if claim.get("agent") != me and not force:
+        raise SystemExit(f"crew: {task} is claimed by {claim.get('agent')}, not {me}.")
     claim = dict(claim)
     claim["heartbeat"] = now_iso()
-    if args.doing:
-        claim["doing"] = args.doing
-    put("claims", args.task, claim)
-    if args.doing:
+    if doing:
+        claim["doing"] = doing
+    put("claims", task, claim)
+    if doing:
         put("status", f"{login()}:{me}", {
-            "agent": me, "state": args.state, "doing": args.doing, "task": args.task,
-            "note": args.note or "",
+            "agent": me, "state": state, "doing": doing, "task": task, "note": note,
         })
-    print(f"{args.task}: heartbeat {claim['heartbeat']}")
+    return claim["heartbeat"]
+
+
+def cmd_beat(args):
+    me = agent_name(args.as_name)
+    heartbeat = beat_claim(args.task, me, args.doing or None, force=args.force,
+                           state=args.state, note=args.note)
+    print(f"{args.task}: heartbeat {heartbeat}")
+
+
+def cmd_while(args) -> int:
+    """Keep a claim alive for the length of a command: `crew while ops2 -- make test`.
+
+    Runs `args.command` as a child process and beats the claim's heartbeat every `--every`
+    seconds (BEAT_INTERVAL_S by default, well inside CLAIM_TTL_S) until the child exits,
+    then returns the child's exit code — a long build needs no `crew beat` calls in the
+    middle of it. Being inside the wrapper is the proof of life; nothing is released on
+    the way out, because the claim outlives the wrapper by design. Ctrl-C terminates the
+    child and then re-raises, so the interrupt still stops the run.
+
+    If the claim cannot be refreshed mid-loop — the board stopped answering, or the claim
+    row is gone — the child is terminated and the error propagates: work must not outlive
+    proof that it is claimed.
+    """
+    me = agent_name(args.as_name)
+    proc = subprocess.Popen(args.command)
+    try:
+        while True:
+            try:
+                return proc.wait(timeout=args.every)
+            except subprocess.TimeoutExpired:
+                beat_claim(args.task, me, None)
+    except (KeyboardInterrupt, SystemExit, BoardUnreachable):
+        proc.terminate()
+        proc.wait()
+        raise
 
 
 def cmd_block(args):
@@ -1107,6 +1153,18 @@ def build_parser() -> argparse.ArgumentParser:
     beat.add_argument("--note", default="")
     beat.add_argument("--force", action="store_true")
     beat.set_defaults(handler=cmd_beat)
+
+    while_ = sub("while", help="keep a claim's heartbeat fresh while a command runs")
+    while_.add_argument("task")
+    while_.add_argument("--every", type=int, default=BEAT_INTERVAL_S,
+                        help=f"seconds between heartbeats (default: {BEAT_INTERVAL_S})")
+    # argparse.PARSER, not REMAINDER: REMAINDER swallows this subcommand's own options
+    # once the task positional is read, so `crew while ops2 --every 60 -- make test`
+    # would hand `--every 60` to the child. PARSER is the REMAINDER shape that still
+    # parses them, and both stop option parsing at the literal `--`.
+    while_.add_argument("command", nargs=argparse.PARSER,
+                        help="the command to run, after a literal --")
+    while_.set_defaults(handler=cmd_while)
 
     say = sub("say", help="post a message")
     say.add_argument("text")

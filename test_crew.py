@@ -590,6 +590,22 @@ def test_board_with_only_a_status_row_is_not_reported_empty():
         board.stop(); crew.set_board()
 
 
+def test_while_beats_during_a_long_child_and_returns_its_exit_code():
+    board = fakeboard.FakeBoard(); board.start()
+    try:
+        crew.set_board(board.url)
+        board.put("tasks", "ops2", {"title": "t", "owner": "clint@example.com:cat", "status": "doing"})
+        board.put("claims", "ops2", {"agent": "cat", "heartbeat": "2026-11-27T10:00:00Z"})
+        code, out, err = run_crew(["while", "ops2", "--every", "1", "--as", "cat", "--", "sleep", "2"], board)
+        assert code == 0, (code, out, err)
+        # run_crew restores the environment board in its finally, which on this machine is
+        # the LIVE one: read the fake's store directly instead of through crew.
+        age = crew.age_minutes(board.rows("claims")["ops2"]["value"]["heartbeat"])
+        assert age < 1, age  # the heartbeat was refreshed while sleep ran
+    finally:
+        board.stop(); crew.set_board()
+
+
 def main() -> int:
     tests = [(name, value) for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]
