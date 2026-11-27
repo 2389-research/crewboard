@@ -32,16 +32,26 @@ def run_crew(argv, board):
     --board is pinned in argv on purpose: crew.main() calls set_board(--board),
     and set_board(None) re-resolves the environment/default board — the LIVE one.
     Without the pin this helper would read and write production."""
-    crew.set_board(board.url)
-    assert crew.BOARD_URL.startswith(board.url), crew.BOARD_URL
     out, err = io.StringIO(), io.StringIO()
     code = 0
     try:
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            crew.main(["--board", board.url, *argv])
-    except SystemExit as e:
-        code = e.code or 0
-    assert crew.BOARD_URL.startswith(board.url), f"crew.main() left the fake board: {crew.BOARD_URL}"
+        crew.set_board(board.url)
+        assert crew.BOARD_URL.startswith(board.url), crew.BOARD_URL
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                crew.main(["--board", board.url, *argv])
+        except SystemExit as e:
+            # A refusal is a string SystemExit ("crew: no task ..."), which `python3
+            # crew.py` would print to stderr and exit 1. Handing the string back as
+            # `code` would make every refusal test compare a message against 1.
+            if isinstance(e.code, str):
+                code = 1
+                err.write(e.code + "\n")
+            else:
+                code = e.code or 0
+        assert crew.BOARD_URL.startswith(board.url), f"crew.main() left the fake board: {crew.BOARD_URL}"
+    finally:
+        crew.set_board()  # a raising test must not leave the board on a dead fake port
     return code, out.getvalue(), err.getvalue()
 
 
@@ -226,6 +236,18 @@ def test_whoami_cache_is_per_board_host():
     finally:
         crew.set_board()
     assert first != second, (first, second)
+
+
+def test_run_crew_reports_refusal_exit_1_with_the_message_on_stderr():
+    board = fakeboard.FakeBoard()
+    board.start()
+    try:
+        code, out, err = run_crew(["claim", "zzzz", "--files", "a.py", "--doing", "x"], board)
+    finally:
+        board.stop()
+    assert code == 1, code
+    assert "no task 'zzzz'" in err, err
+    assert "no task" not in out, out
 
 
 def test_fake_board_serves_the_row_api_end_to_end():
