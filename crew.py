@@ -7,6 +7,7 @@ heartbeat is proof of life, and a status row is what a human reads to see who is
 doing what.
 
     crew board                      what is taken, what is open, what was said
+    crew inbox [--ack]              what is unread for me; --ack marks it read
     crew task [<id>] --title "..."  create the task row a claim requires
     crew claim <task> --files a,b   declare intent before you touch files
     crew beat <task> --doing "..."  heartbeat + progress (every milestone)
@@ -21,8 +22,8 @@ pi session id's last 6. The login comes from the artifact host (Tailscale) — y
 cannot write as anyone else.
 
 Exit codes: 0 success, 1 a command refused (no live claim, live claim held by
-someone else), 2 the board could not be reached — "board down" is never reported
-as "board empty" or "you have no claim".
+someone else, unread inbox items), 2 the board could not be reached — "board down"
+is never reported as "board empty" or "you have no claim".
 
 Board: any artifact-host deployment of the same row API. Point at one with
 `--board https://host/p/<slug>/` (or just `--board https://host`, with the slug
@@ -369,6 +370,36 @@ def cmd_board(args):
     print(f"board: {BOARD_URL}")
 
 
+def cmd_inbox(args) -> int:
+    """What is unread for you, one line each. Prints only — a peek must not erase state.
+
+    Exit 1 when unread items came back, so a harness gate can fail on them; 0 when the
+    inbox is empty. A first run (no `reads` row) is a baseline: it shows a bounded
+    lookback and exits 0 regardless, because every existing agent's tooling would
+    otherwise fail on day one for an inbox nobody opted into. `--ack` prints first and
+    moves the cursor after, so the items are on screen before the state changes.
+    """
+    me = agent_name(args.as_name)
+    who = login()
+    cursor, baseline = read_cursor(me, who)
+    items = inbox_items(me, who, cursor, baseline, include_broadcast=args.broadcast)
+    for item in items:
+        text = " ".join(item["text"].split())  # one item, one line: rows may carry newlines
+        print(f"  {item['stamp'][:16]} {item['kind']:12s} {item['task'] or item['collection']:6s} "
+              f"{item['agent']:18s} {text[:64]}")
+    print(f"{len(items)} unread {'item' if len(items) == 1 else 'items'} for {me}"
+          if items else f"no unread items for {me}")
+    if baseline:
+        print("first run: inbox baseline set to now; older mentions are not tracked")
+    if args.ack:
+        ack_cursor(me, who)
+        print(f"marked read up to now for {me}")
+        return 0
+    if items:
+        print("not marked read — run `crew inbox --ack` when you have taken them in")
+    return 1 if items and not baseline else 0
+
+
 def cmd_task(args):
     """Create a task row — the route `crew claim` needs, so nobody hand-curls the board."""
     tasks = rows("tasks")
@@ -471,10 +502,12 @@ def inbox_items(me: str, who: str, cursor: str, baseline: bool,
                 include_broadcast: bool = False) -> list[dict]:
     """The rows that are for `me`, oldest first: what `crew inbox` shows.
 
-    One item is ``{"kind", "collection", "key", "stamp", "task", "text"}``. `kind`
-    says why it is here — a `mention` of @me or @who, a `reply` to a message I wrote, a
-    `comment` on a task I claim or own, a `task-change` on such a task, or a plain
-    `broadcast` (only when asked for) — and `task` is the task id, "" for board rows.
+    One item is ``{"kind", "collection", "key", "stamp", "task", "text", "agent"}``.
+    `kind` says why it is here — a `mention` of @me or @who, a `reply` to a message I
+    wrote, a `comment` on a task I claim or own, a `task-change` on such a task, or a
+    plain `broadcast` (only when asked for) — and `task` is the task id, "" for board
+    rows. `agent` is who wrote the row: the author field the board renders, or the
+    host's `updated_by` for a task change, which has no author of its own.
 
     Unread means `stamp > cursor`. A baseline run has no cursor yet, so it shows the
     last LOOKBACK_S instead of all of history. Stamps are compared through `parse_iso`,
@@ -521,7 +554,8 @@ def inbox_items(me: str, who: str, cursor: str, baseline: bool,
         else:
             continue
         items.append({"kind": kind, "collection": "board", "key": key,
-                      "stamp": stamp, "task": "", "text": text})
+                      "stamp": stamp, "task": "", "text": text,
+                      "agent": str(value.get("agent") or value.get("author") or "")})
 
     for key, meta in comments.items():
         value = meta["value"]
@@ -539,7 +573,8 @@ def inbox_items(me: str, who: str, cursor: str, baseline: bool,
         else:
             continue
         items.append({"kind": kind, "collection": "task-comments", "key": key,
-                      "stamp": stamp, "task": task_id, "text": text})
+                      "stamp": stamp, "task": task_id, "text": text,
+                      "agent": str(value.get("agent") or value.get("author") or "")})
 
     for key, meta in tasks.items():
         # A task row keeps its `created_at` for life, so the host's `updated_at` is the
@@ -551,7 +586,8 @@ def inbox_items(me: str, who: str, cursor: str, baseline: bool,
             continue
         items.append({"kind": "task-change", "collection": "tasks", "key": key,
                       "stamp": stamp, "task": key,
-                      "text": str(meta["value"].get("title") or "")})
+                      "text": str(meta["value"].get("title") or ""),
+                      "agent": str(meta.get("updated_by") or "")})
 
     items.sort(key=lambda item: parse_iso(item["stamp"]))  # stable: ties keep board order
     return items
@@ -885,6 +921,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub("whoami").set_defaults(handler=cmd_whoami)
     sub("board").set_defaults(handler=cmd_board)
+    inbox = sub("inbox", help="what is unread for you (writes nothing; --ack marks it read)")
+    inbox.add_argument("--ack", action="store_true", help="mark what was shown as read")
+    inbox.add_argument("--broadcast", action="store_true",
+                       help="also list plain board messages — no @ and no reply")
+    inbox.set_defaults(handler=cmd_inbox)
     sub("check").set_defaults(handler=cmd_check)
     sub("sweep").set_defaults(handler=cmd_sweep)
     migrate = sub("migrate-comments",

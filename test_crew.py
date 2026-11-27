@@ -352,6 +352,99 @@ def test_inbox_baseline_shows_only_the_lookback_window():
         board.stop(); crew.set_board()
 
 
+def ago_iso(seconds: int) -> str:
+    """An ISO stamp `seconds` in the past, for seeding an inbox with unread rows.
+
+    Relative on purpose: `read_cursor`/`ack_cursor` stamp NOW, so a fixed calendar
+    date in a seed silently becomes "already read" the day the clock passes it.
+    """
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - seconds))
+
+
+def board_key(stamp: str, suffix: str) -> str:
+    """A board message key for a seeded row: the compact stamp first, so it sorts by time."""
+    return stamp.replace("-", "").replace(":", "") + "000Z." + suffix
+
+
+def test_inbox_peek_exits_1_and_does_not_write_the_reads_row():
+    board = fakeboard.FakeBoard(); board.start()
+    try:
+        crew.set_board(board.url)
+        read_at = ago_iso(3 * 3600)
+        unread_at = ago_iso(2 * 3600)
+        board.put("board", board_key(read_at, "aaaa"),
+                  {"agent": "boss", "text": "@cat hello", "created_at": read_at})
+        board.put("reads", "clint@example.com:cat",
+                  {"agent": "cat", "login": "clint@example.com", "cursor": read_at})
+        board.put("board", board_key(unread_at, "bbbb"),
+                  {"agent": "boss", "text": "@cat again", "created_at": unread_at})
+        code, out, err = run_crew(["inbox", "--as", "cat"], board)
+        assert code == 1 and "unread" in out and "@cat again" in out, (code, out, err)
+        # Peek writes nothing: the cursor is still exactly where it was.
+        assert board.rows("reads")["clint@example.com:cat"]["value"]["cursor"] == read_at, board.rows("reads")
+    finally:
+        board.stop(); crew.set_board()
+
+
+def test_inbox_ack_clears_and_exits_zero_after():
+    board = fakeboard.FakeBoard(); board.start()
+    try:
+        crew.set_board(board.url)
+        stamp = ago_iso(3600)
+        board.put("board", board_key(stamp, "bbbb"),
+                  {"agent": "boss", "text": "@cat again", "created_at": stamp})
+        code, out, err = run_crew(["inbox", "--ack", "--as", "cat"], board)
+        assert code == 0 and "@cat again" in out, (code, out, err)
+        code2, out2, err2 = run_crew(["inbox", "--as", "cat"], board)
+        assert code2 == 0 and "no unread" in out2.lower(), (code2, out2, err2)
+    finally:
+        board.stop(); crew.set_board()
+
+
+def test_inbox_board_down_is_exit_2_not_empty():
+    # --board is pinned for the same reason run_crew pins it: crew.main() calls
+    # set_board(None) when the flag is absent, and that re-resolves $CREW_HOST — the
+    # LIVE board — so the test would probe production and pass on a real answer.
+    out = io.StringIO(); err = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            crew.main(["--board", "https://127.0.0.1:9/", "inbox", "--as", "cat"])
+    except SystemExit as exit_code:
+        assert exit_code.code == 2, exit_code.code
+        assert "unreachable" in err.getvalue().lower(), err.getvalue()
+    else:
+        raise AssertionError("a board that is down must not look like an empty inbox")
+    finally:
+        crew.set_board()
+    assert "no unread" not in out.getvalue().lower(), out.getvalue()
+
+
+def test_inbox_shows_replies_and_broadcasts_only_when_asked():
+    # Pins the elif order in inbox_items: mention, then reply, then broadcast.
+    board = fakeboard.FakeBoard(); board.start()
+    try:
+        crew.set_board(board.url)
+        read_at = ago_iso(3 * 3600)
+        unread_at = ago_iso(2 * 3600)
+        question = board_key(read_at, "cat1")
+        board.put("board", question,
+                  {"agent": "cat", "text": "anyone seen the doc?", "created_at": read_at})
+        board.put("board", board_key(unread_at, "bbbb"),
+                  {"agent": "boss", "text": "yes, it moved",
+                   "reply_to": question, "created_at": unread_at})
+        board.put("board", board_key(unread_at, "cccc"),
+                  {"agent": "boss", "text": "general news", "created_at": unread_at})
+        board.put("reads", "clint@example.com:cat",
+                  {"agent": "cat", "login": "clint@example.com", "cursor": read_at})
+        code, out, err = run_crew(["inbox", "--as", "cat"], board)
+        assert code == 1 and "reply" in out and "yes, it moved" in out, (code, out, err)
+        assert "general news" not in out, out          # a plain message needs --broadcast
+        code2, out2, err2 = run_crew(["inbox", "--broadcast", "--as", "cat"], board)
+        assert code2 == 1 and "broadcast" in out2 and "general news" in out2, (code2, out2, err2)
+    finally:
+        board.stop(); crew.set_board()
+
+
 def main() -> int:
     tests = [(name, value) for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]
