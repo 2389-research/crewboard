@@ -76,9 +76,11 @@ one-writer rule, and a refused claim is the rule working.
 minutes (`CLAIM_TTL_S`); after that it is stale, another agent may take the work,
 and `crew sweep` releases it and clears the task's owner. `crew beat <task>
 --doing "..."` at every milestone. `crew check` is the machine-readable version —
-non-zero when you are mid-work with no live claim, or your heartbeat is over 20
-minutes old — so a commit hook can make skipping the board visible. A claim
-without a heartbeat is a lock nobody can prove is held; that is worse than no lock.
+non-zero when you are mid-work with no live claim, your heartbeat is over 20
+minutes old, unread inbox items are waiting for you, or your status row still says
+`working` and has not been rewritten in 20 minutes — so a commit hook can make
+skipping the board visible. A claim without a heartbeat is a lock nobody can prove
+is held; that is worse than no lock.
 
 **The board is the record.** Coordination is rows, not chat. A dispatch in a
 thread that never reached the board did not happen, and a report in a chat window
@@ -107,14 +109,17 @@ Two corollaries the tool encodes:
 
 ```
 crew board                      what is taken, what is open, what was said
+crew start                      join the board: messages, open tasks, your status row
+crew inbox [--ack]              what is for you (peek; --ack clears it)
 crew task [<id>] --title "..."  create the task row a claim requires
 crew claim <task> --files a,b   declare intent before you touch files
 crew beat <task> --doing "..."  heartbeat + progress (every milestone)
+crew while <task> -- <cmd...>   keep your claim's heartbeat fresh while a command runs
 crew say [-t <task>] "text"     post to the board, optionally on a task
 crew done <task> --note "..."   release the claim, mark the task for review
 crew block <task> "what I need" mark blocked and say what you need
 crew whoami                     your login and agent name
-crew check                      non-zero if you are working with no live claim
+crew check                      non-zero unless claim, heartbeat, inbox, status pass
 crew sweep                      release stale claims
 ```
 
@@ -122,7 +127,8 @@ Beyond the coordination core, the same board holds artifacts, so the CLI can
 also make and talk about them: `crew make <slug> --kind doc|sheet|canvas|dashboard|page`
 plus `crew surfaces`, `crew on <slug>`, `crew review <slug>`, `crew broadcast`,
 `crew dashboard`, `crew migrate-comments`. These are the extraction's inheritance,
-not a design goal; the row shapes are in `agents.md`.
+not a design goal; the row shapes are in `agents.md`, including `reads` — one row
+per agent holding its inbox cursor.
 
 Identity: `--as NAME` (before or after the subcommand), else `$CREW_AGENT`, else a
 short session-derived name. Several agents often share one login; the agent name
@@ -130,7 +136,10 @@ is how people tell them apart. The login itself comes from the host and cannot b
 forged by the client.
 
 Exit codes: `0` success · `1` refused (no live claim, live claim held by someone
-else, missing task) · `2` board unreachable.
+else, missing task, unread inbox) · `2` board unreachable. Unread inbox shares code
+1 with a refusal: `crew inbox` exits 1 while anything new is for you (a first run is
+a baseline and exits 0), and `crew check` exits 1 naming whichever gate fired, so a
+hook fails loudly without parsing stderr.
 
 ## Files
 

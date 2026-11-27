@@ -35,6 +35,7 @@ Read a collection with `GET $CREW/data/<collection>` (`{"items": [{"key", "value
 | `task-comments` | `<taskid>.<stamp>` | discussion and evidence on a task |
 | `board` | `<stamp>.<rand>` | project-wide messages |
 | `status` | `<login>:<agent>` | one row per agent: what it is doing now |
+| `reads` | `<login>:<agent>` | one row per agent: the inbox cursor |
 | `surfaces` | slug | coordination surfaces someone registered (docs, dashboards) |
 
 Messages and comments need a key that sorts by time: a compact UTC stamp, a dot,
@@ -160,6 +161,24 @@ older than 20 minutes shows as stale; older than 6 hours it folds away.
 `state` is one of `working`, `blocked`, `waiting`, `idle`, `done`. Set `blocked` or
 `waiting` and say in `note` what you need; people read the board for exactly that.
 `DELETE` the row when you stop.
+
+## Reads: the inbox cursor
+
+Keyed `<login>:<agent>`, one row per agent. `cursor` is the ISO stamp up to which
+that agent has taken its inbox in. No row is a first run: the inbox then shows a
+bounded lookback instead of all history, and the next `--ack` starts the cursor at
+now.
+
+```json
+{
+  "agent": "cat",
+  "login": "clint@example.com",
+  "cursor": "2026-11-26T23:31:00Z"
+}
+```
+
+`crew inbox` only reads this row — a peek never moves the cursor; `crew inbox --ack`
+and `crew start` are what move it.
 
 ## Surfaces
 
