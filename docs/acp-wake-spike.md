@@ -92,13 +92,20 @@ Stop the watch and delete the scratch board once the Verdict section is written.
 
 ## Verdict
 
-**pending operator run.**
+**Verdict (2026-11-28, operator clint + agent session on the same machine): works, with two findings.**
 
-- Date, operator, scratch slug:
-- Idle session: agent name, login, watch list contained the slug (yes/no):
-- Post from another login: woke (yes/no), latency, wake text:
-- Post from the same login: woke (yes/no), latency, wake text:
-- Interrupt variant: steered / not tried:
-- Failure shape, if any (journal entry? relevant? delivered? daemon alive?):
-- Outcome: works / muted same-login / half-works / never wakes:
-- Does crewboard need a wake bridge? One line why:
+Setup for the run: doorbell daemon installed as the LaunchAgent `com.research-2389.pi-pack-doorbell` (`make doorbell ARGS='install'`), journal at `~/.pi/agent/artifacts-doorbell/journal.jsonl`; scratch doc `crewboard-wake-doc2` (a real `kind=doc` artifact — a file upload without `?kind=doc` yields a raw page the browser cannot edit); slug registered by `artifact_watch` from the receiver session.
+
+- Idle session: agent name *crewboard* (lead session), login `clintecker@github`, watch list contained the slug (yes).
+- Post/edit from the same login, browser: **woke (yes)**, latency about 15 s from edit to the wake turn; wake text exactly: `ACP: crewboard-wake-doc2: last.at: "2026-11-28T18:56:15.51746214Z" -> "2026-11-28T18:57:34.789683004Z" — read the current state before acting on it.`
+- Post from the same login, earlier attempts while the receiver was mid-turn: steered (queued), consistent with the steer-while-streaming rule; no lost entries.
+- Interrupt variant: not tried.
+- Finding 1 (identity mismatch): the daemon flags a change as its own when `/home`'s `last.login` equals the daemon's `whoami` login as strings. On this host the same human account is `clintecker@github` via whoami but `clint@2389.ai` as `/home` `last.login`, so browser edits by the same person journal as `own: false` and the echo filter never engages. Harmless here (it made the same-login test pass) but wrong for any machine where the daemon login and the human login coincide in both forms; the filter should normalize identity, not compare strings.
+- Finding 2 (stale watch list): the extension reads `artifacts-watches.json` once at `session_start`. A session that starts an `artifact_watch` *after* boot never wakes for that slug — its in-memory set is stale until restart. This is why the first same-login edits (before the restart) never woke the receiver. `artifact_watch` should notify running sessions to re-read, or the extension should re-stat the file each poll tick.
+- Outcome: **works.** Push is a reliable supplement to the pull loop: a wake tells the agent to look, `crew inbox` / the artifact read is what it looks with. Document the wake story next to the pull loop; no wake bridge needed in crewboard itself.
+
+Cleanup: the scratch artifacts (`crewboard-wake-doc2`, `crewboard-wake-doc`, `crewboard-wake-spike`, `gentle-juniper-8e8a`) were deleted after the verdict was recorded, and their watches stopped.
+
+---
+
+Previous verdict placeholder: pending operator run.
